@@ -610,6 +610,7 @@ function createEngine(rng) {
     picked: null,
     result: null,
     endsAt: null,       // batas waktu soal (ms, jam host)
+    paused: false,      // true saat timer dijeda (notifikasi benar/salah sedang tampil)
     settings: { mode: "acak" }
   };
   const nm = (t) => s.teams[t].name;
@@ -690,7 +691,7 @@ function createEngine(rng) {
   /* ---------- Alur permainan ---------- */
   function load() {
     s.qi++;
-    s.tried = []; s.eliminated = []; s.picked = null; s.result = null; s.from = null; s.endsAt = null;
+    s.tried = []; s.eliminated = []; s.picked = null; s.result = null; s.from = null; s.endsAt = null; s.paused = false;
     if (s.qi >= deck.length) { s.phase = "end"; s.turn = null; s.how = null; return; }
     if (s.qi === 0 || s.settings.mode === "rebutan") {
       s.turn = null; s.how = null; s.phase = "ready";
@@ -731,7 +732,7 @@ function createEngine(rng) {
     return true;
   }
   function buzz(team) {
-    if (s.phase !== "open" || !TEAMS.includes(team) || !s.teams[team].owner || s.tried.includes(team)) return false;
+    if (s.phase !== "open" || s.paused || !TEAMS.includes(team) || !s.teams[team].owner || s.tried.includes(team)) return false;
     s.turn = team; s.how = "buzz"; s.phase = "answering";
     return true;
   }
@@ -753,7 +754,7 @@ function createEngine(rng) {
       s.lastTeam = team; s.turn = null; s.phase = "reveal"; s.endsAt = null;
     } else {
       s.from = team;          // tim yang salah tidak boleh ikut lagi; tim sisanya rebutan buzzer
-      s.endsAt = Date.now() + QUESTION_MS;   // hitung mundur diulang dari 30 detik untuk tim berikutnya
+      s.endsAt = null; s.paused = true;      // timer dijeda selama notifikasi tampil; lanjut dari 30 detik lewat resume()
       s.turn = null;
       s.how = "pass";
       s.phase = "open";
@@ -762,16 +763,21 @@ function createEngine(rng) {
   }
   function skip() {
     if (!["ready", "open", "answering"].includes(s.phase)) return false;
-    s.turn = null; s.endsAt = null; s.result = { type: "skip" }; s.phase = "reveal";
+    s.turn = null; s.endsAt = null; s.paused = false; s.result = { type: "skip" }; s.phase = "reveal";
     return true;
   }
   function timeout() {
     if (s.phase !== "open" && s.phase !== "answering") return false;
-    s.turn = null; s.endsAt = null; s.result = { type: "timeout" }; s.phase = "reveal";
+    s.turn = null; s.endsAt = null; s.paused = false; s.result = { type: "timeout" }; s.phase = "reveal";
+    return true;
+  }
+  function resume() {
+    if (!s.paused || s.phase !== "open") return false;
+    s.paused = false; s.endsAt = Date.now() + QUESTION_MS;
     return true;
   }
   function reset() {
-    s.endsAt = null;
+    s.endsAt = null; s.paused = false;
     s.phase = "lobby"; s.qi = -1; s.scores = { A: 0, B: 0, C: 0 };
     s.turn = null; s.how = null; s.from = null; s.tried = []; s.eliminated = [];
     s.lastTeam = null; s.picked = null; s.result = null;
@@ -808,7 +814,7 @@ function createEngine(rng) {
 
   return {
     s, TEAMS, POINTS, NAME_MAX, registered, teamOf, claim, setName, setSound, release, releaseAll,
-    normalizeBank, question, total, canStart, start, next, openBuzz, buzz, answer, skip, timeout, reset, QUESTION_MS,
+    normalizeBank, question, total, canStart, start, next, openBuzz, buzz, answer, skip, timeout, resume, reset, QUESTION_MS,
     message, ranking,
     snapshot: () => JSON.parse(JSON.stringify({ s, deck })),
     restore: (o) => { if (o && o.s) { Object.assign(s, o.s); deck = Array.isArray(o.deck) ? o.deck : []; } }
@@ -1176,7 +1182,7 @@ function createEngine(rng) {
       correct: s.phase === "reveal" && q ? q.correct : null,
       picked: s.picked,
       turn: s.turn, message: E.message(), delayMs: PHONE_DELAY_MS,
-      tried: s.tried.slice(), remainMs: s.endsAt ? Math.max(0, s.endsAt - Date.now()) : null,
+      tried: s.tried.slice(), remainMs: s.paused ? E.QUESTION_MS : (s.endsAt ? Math.max(0, s.endsAt - Date.now()) : null), paused: !!s.paused,
       scores: s.scores,
       teams: Object.fromEntries(E.TEAMS.map((t) => [t, {
         taken: !!s.teams[t].owner, name: s.teams[t].name, sound: s.teams[t].sound, locked: s.teams[t].locked, online: onlineOf(t) > 0
@@ -1190,6 +1196,11 @@ function createEngine(rng) {
       if (!conn.open) return;
       try { conn.send({ type: "state", s: st, you: { team: E.teamOf(info.pid) } }); } catch { /* abaikan */ }
     });
+  }
+  const VERDICT_OK_MS = 2200, VERDICT_BAD_MS = 1400;   // lama notifikasi benar / salah
+  let holdUntil = 0;
+  function resumeAfterVerdict() {
+    if (E.s.paused && Date.now() >= holdUntil - 20 && E.resume()) update();
   }
   function broadcastVerdict(ok, team) {
     const s = E.s, name = s.teams[team].name;
@@ -1239,7 +1250,7 @@ function createEngine(rng) {
       if (!team || team !== E.s.turn) return;
       if (Date.now() - turnAt < ANSWER_DELAY_MS) { tell(conn, "Tunggu sebentar sebelum memilih jawaban."); update(); return; }
       const r = E.answer(team, m.index);
-      if (r.ok) { playClip(r.correct ? SFX.good : SFX.bad, CLIP_MS); showVerdict(r.correct, team); update(); broadcastVerdict(r.correct, team); }
+      if (r.ok) { playClip(r.correct ? SFX.good : SFX.bad, CLIP_MS); if (E.s.paused) holdUntil = Date.now() + VERDICT_BAD_MS; showVerdict(r.correct, team); update(); broadcastVerdict(r.correct, team); if (E.s.paused) setTimeout(resumeAfterVerdict, VERDICT_BAD_MS); }
     }
   }
   /* HP tim menutup tab / terputus: di lobby, slot timnya dikosongkan otomatis supaya tidak macet. */
@@ -1489,7 +1500,7 @@ function createEngine(rng) {
     v.hidden = false;
     const box = v.querySelector(".vbox"); box.style.animation = "none"; void box.offsetWidth; box.style.animation = "";
     clearTimeout(verdictT);
-    verdictT = setTimeout(() => { v.hidden = true; }, ok ? 3400 : 2200);
+    verdictT = setTimeout(() => { v.hidden = true; }, ok ? 2200 : 1400);
   }
 
   /* ---------- Countdown 30 detik ---------- */
@@ -1499,6 +1510,8 @@ function createEngine(rng) {
     if ((s.phase === "open" || s.phase === "answering") && s.endsAt) {
       const left = Math.max(0, Math.ceil((s.endsAt - Date.now()) / 1000));
       t.hidden = false; t.textContent = "⏱ " + left; t.className = "timer" + (left <= 10 ? " low" : "");
+    } else if (s.phase === "open" && s.paused) {
+      t.hidden = false; t.textContent = "⏱ " + Math.round(E.QUESTION_MS / 1000); t.className = "timer";
     } else if (s.phase === "ready") {
       t.hidden = false; t.textContent = "⏱ " + Math.round(E.QUESTION_MS / 1000) + " detik (mulai saat buzzer dibuka)"; t.className = "timer idle";
     } else {
@@ -1510,6 +1523,7 @@ function createEngine(rng) {
     if ((s.phase === "open" || s.phase === "answering") && s.endsAt && Date.now() >= s.endsAt) {
       if (E.timeout()) { beep(220, 0.6); update(); return; }
     }
+    resumeAfterVerdict();
     renderTimer();
   }, 250);
   function update() { trackTurn(); save(); render(); renderTimer(); broadcast(); syncMusic(); }
@@ -1721,7 +1735,7 @@ function createEngine(rng) {
     const box = v.querySelector(".vbox"); box.style.animation = "none"; void box.offsetWidth; box.style.animation = "";
     try { navigator.vibrate?.(ok ? [60, 40, 60] : [200]); } catch { /* abaikan */ }
     clearTimeout(verdictT);
-    verdictT = setTimeout(() => { v.hidden = true; }, ok ? 3400 : 2200);
+    verdictT = setTimeout(() => { v.hidden = true; }, ok ? 2200 : 1400);
   }
   function onData(m) {
     if (!m) return;
@@ -1835,6 +1849,7 @@ function createEngine(rng) {
   function renderTimer() {
     const t = $("timer");
     if (!t) return;
+    if (state && state.paused && state.phase === "open") { t.hidden = false; t.textContent = "⏱ " + Math.max(0, Math.ceil((state.remainMs || 0) / 1000)); t.className = "timer"; return; }
     if (!state || state.remainMs == null || !timerEnd || !(state.phase === "open" || state.phase === "answering")) { t.hidden = true; return; }
     const left = Math.max(0, Math.ceil((timerEnd - Date.now()) / 1000));
     t.hidden = false; t.textContent = "⏱ " + left; t.className = "timer" + (left <= 10 ? " low" : "");
@@ -1855,7 +1870,7 @@ function createEngine(rng) {
     const buzz = $("buzz");
     buzz.className = me || "";
     buzz.hidden = s.phase === "answering" && s.turn === me;
-    buzz.disabled = !(s.phase === "open" && me && !triedMe);
+    buzz.disabled = !(s.phase === "open" && me && !triedMe && !s.paused);
     buzz.textContent = (s.phase === "open" && triedMe) ? "✖ SUDAH SALAH" : "BUZZ!";
     renderTimer();
     renderOptions();
@@ -1882,7 +1897,7 @@ function createEngine(rng) {
 
   /* ---------- Aksi ---------- */
   function pressBuzz() {
-    if (buzzSent || !state || state.phase !== "open" || !you.team || (state.tried || []).includes(you.team)) return;
+    if (buzzSent || !state || state.phase !== "open" || state.paused || !you.team || (state.tried || []).includes(you.team)) return;
     buzzSent = true;
     $("buzz").disabled = true;
     send({ type: "buzz" });
