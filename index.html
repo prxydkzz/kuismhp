@@ -130,6 +130,9 @@ body { margin:0; color:var(--text); font-family:system-ui,"Segoe UI",sans-serif;
 #verdict .vpts{font-size:clamp(1.1rem,2.4vw,1.6rem);font-weight:800}
 #verdict.ok .vpts{color:#16a34a}
 #verdict.bad .vpts{color:#dc2626}
+#verdict.first .vmark{display:none}
+#verdict.first .vbox{border:7px solid #0ea5e9}
+#verdict.first .vpts{color:#0369a1}
 #verdict .cf{position:absolute;top:0;width:10px;height:16px;border-radius:2px;animation:confetti linear forwards}
 #hostApp .timer{text-align:center;font-weight:900;font-size:2.4rem;letter-spacing:1px;padding:8px 16px;border-radius:16px;background:#fff;color:#0b4f80;border:2px solid #a9cbe8;margin:12px 0;box-shadow:0 4px 14px rgba(10,70,120,.18)}
 #hostApp .timer.low{color:#dc2626;border-color:#ef4444;animation:pulse 1s infinite}
@@ -728,17 +731,18 @@ function createEngine(rng) {
   function openBuzz() {
     if (s.phase !== "ready") return false;
     s.phase = "open";
-    s.endsAt = Date.now() + QUESTION_MS;
+    s.endsAt = null;        // saat rebutan buzzer timer tidak berjalan
     return true;
   }
   function buzz(team) {
     if (s.phase !== "open" || s.paused || !TEAMS.includes(team) || !s.teams[team].owner || s.tried.includes(team)) return false;
     s.turn = team; s.how = "buzz"; s.phase = "answering";
+    s.endsAt = null; s.paused = true;   // timer baru berjalan setelah notifikasi "menjawab duluan" hilang
     return true;
   }
   function answer(team, idx) {
     const q = question();
-    if (s.phase !== "answering" || team !== s.turn || !q) return { ok: false };
+    if (s.phase !== "answering" || s.paused || team !== s.turn || !q) return { ok: false };
     if (!Number.isInteger(idx) || idx < 0 || idx >= q.options.length || s.eliminated.includes(idx)) return { ok: false };
     s.picked = idx;
     if (idx === q.correct) {
@@ -754,7 +758,7 @@ function createEngine(rng) {
       s.lastTeam = team; s.turn = null; s.phase = "reveal"; s.endsAt = null;
     } else {
       s.from = team;          // tim yang salah tidak boleh ikut lagi; tim sisanya rebutan buzzer
-      s.endsAt = null; s.paused = true;      // timer dijeda selama notifikasi tampil; lanjut dari 30 detik lewat resume()
+      s.endsAt = null; s.paused = true;      // rebutan: tombol dikunci sebentar selama notifikasi salah tampil
       s.turn = null;
       s.how = "pass";
       s.phase = "open";
@@ -772,8 +776,9 @@ function createEngine(rng) {
     return true;
   }
   function resume() {
-    if (!s.paused || s.phase !== "open") return false;
-    s.paused = false; s.endsAt = Date.now() + QUESTION_MS;
+    if (!s.paused || (s.phase !== "open" && s.phase !== "answering")) return false;
+    s.paused = false;
+    if (s.phase === "answering") s.endsAt = Date.now() + QUESTION_MS;   // 30 detik dimulai saat tim mulai menjawab
     return true;
   }
   function reset() {
@@ -1182,7 +1187,7 @@ function createEngine(rng) {
       correct: s.phase === "reveal" && q ? q.correct : null,
       picked: s.picked,
       turn: s.turn, message: E.message(), delayMs: PHONE_DELAY_MS,
-      tried: s.tried.slice(), remainMs: s.paused ? E.QUESTION_MS : (s.endsAt ? Math.max(0, s.endsAt - Date.now()) : null), paused: !!s.paused,
+      tried: s.tried.slice(), remainMs: s.paused ? (s.phase === "answering" ? E.QUESTION_MS : null) : (s.endsAt ? Math.max(0, s.endsAt - Date.now()) : null), paused: !!s.paused,
       scores: s.scores,
       teams: Object.fromEntries(E.TEAMS.map((t) => [t, {
         taken: !!s.teams[t].owner, name: s.teams[t].name, sound: s.teams[t].sound, locked: s.teams[t].locked, online: onlineOf(t) > 0
@@ -1197,7 +1202,7 @@ function createEngine(rng) {
       try { conn.send({ type: "state", s: st, you: { team: E.teamOf(info.pid) } }); } catch { /* abaikan */ }
     });
   }
-  const VERDICT_OK_MS = 2200, VERDICT_BAD_MS = 1400;   // lama notifikasi benar / salah
+  const VERDICT_OK_MS = 2200, VERDICT_BAD_MS = 1400, VERDICT_FIRST_MS = 1500;   // lama notifikasi benar / salah / menjawab duluan
   let holdUntil = 0;
   function resumeAfterVerdict() {
     if (E.s.paused && Date.now() >= holdUntil - 20 && E.resume()) update();
@@ -1208,6 +1213,13 @@ function createEngine(rng) {
       type: "verdict", ok: !!ok, team, name,
       sub: ok ? "BENAR! +" + E.POINTS + " poin" : (s.phase === "reveal" ? "Tidak ada tim yang benar" : "Rebutan lagi untuk tim lainnya!")
     };
+    conns.forEach((info, conn) => {
+      if (!conn.open) return;
+      try { conn.send(msg); } catch { /* abaikan */ }
+    });
+  }
+  function broadcastFirst(team) {
+    const msg = { type: "verdict", kind: "first", ok: false, team, name: E.s.teams[team].name, sub: "Bersiap menjawab…" };
     conns.forEach((info, conn) => {
       if (!conn.open) return;
       try { conn.send(msg); } catch { /* abaikan */ }
@@ -1244,11 +1256,15 @@ function createEngine(rng) {
       if (team && E.buzz(team)) {
         const snd = soundOf(E.s.teams[team].sound);
         if (snd) playClip(snd.file, CLIP_MS);
+        holdUntil = Date.now() + VERDICT_FIRST_MS;
+        showFirst(team);
         update();
+        broadcastFirst(team);
+        setTimeout(resumeAfterVerdict, VERDICT_FIRST_MS);
       }
     } else if (m.type === "answer") {
       if (!team || team !== E.s.turn) return;
-      if (Date.now() - turnAt < ANSWER_DELAY_MS) { tell(conn, "Tunggu sebentar sebelum memilih jawaban."); update(); return; }
+      if (E.s.paused || Date.now() - turnAt < ANSWER_DELAY_MS) { tell(conn, "Tunggu sebentar sebelum memilih jawaban."); update(); return; }
       const r = E.answer(team, m.index);
       if (r.ok) { playClip(r.correct ? SFX.good : SFX.bad, CLIP_MS); if (E.s.paused) holdUntil = Date.now() + VERDICT_BAD_MS; showVerdict(r.correct, team); update(); broadcastVerdict(r.correct, team); if (E.s.paused) setTimeout(resumeAfterVerdict, VERDICT_BAD_MS); }
     }
@@ -1479,6 +1495,20 @@ function createEngine(rng) {
       '<text x="60" y="92" text-anchor="middle" font-family="system-ui,Segoe UI,sans-serif" font-size="56" font-weight="900" fill="#fff">' + team + '</text></svg>';
   }
   let verdictT = null;
+  function showFirst(team) {
+    const v = $("verdict");
+    if (!v || !team) return;
+    v.className = "first";
+    v.querySelector(".vmark").textContent = "";
+    v.querySelector(".vlogo").innerHTML = logoSvg(team);
+    v.querySelector(".vname").textContent = E.s.teams[team].name + " menjawab duluan!";
+    v.querySelector(".vpts").textContent = "Bersiap menjawab…";
+    v.querySelectorAll(".cf").forEach((n) => n.remove());
+    v.hidden = false;
+    const box = v.querySelector(".vbox"); box.style.animation = "none"; void box.offsetWidth; box.style.animation = "";
+    clearTimeout(verdictT);
+    verdictT = setTimeout(() => { v.hidden = true; }, VERDICT_FIRST_MS);
+  }
   function showVerdict(ok, team) {
     const v = $("verdict");
     if (!v || !team) return;
@@ -1510,10 +1540,10 @@ function createEngine(rng) {
     if ((s.phase === "open" || s.phase === "answering") && s.endsAt) {
       const left = Math.max(0, Math.ceil((s.endsAt - Date.now()) / 1000));
       t.hidden = false; t.textContent = "⏱ " + left; t.className = "timer" + (left <= 10 ? " low" : "");
-    } else if (s.phase === "open" && s.paused) {
+    } else if (s.phase === "answering" && s.paused) {
       t.hidden = false; t.textContent = "⏱ " + Math.round(E.QUESTION_MS / 1000); t.className = "timer";
     } else if (s.phase === "ready") {
-      t.hidden = false; t.textContent = "⏱ " + Math.round(E.QUESTION_MS / 1000) + " detik (mulai saat buzzer dibuka)"; t.className = "timer idle";
+      t.hidden = false; t.textContent = "⏱ " + Math.round(E.QUESTION_MS / 1000) + " detik (mulai saat tim menjawab)"; t.className = "timer idle";
     } else {
       t.hidden = true;
     }
@@ -1620,6 +1650,8 @@ function createEngine(rng) {
   let state = null, you = { team: null };
   let selSound = null, nameTimer = null, toastTimer = null, previewTimer = null, previewAudio = null;
   let timerEnd = 0;
+  let pendingClaim = null, pendingName = null;   // pilihan tim/nama yang dibuat sebelum koneksi siap
+  const previewState = { phase: "lobby", teams: Object.fromEntries(TEAMS.map((t) => [t, { taken: false, name: "Team " + t, sound: null, locked: false, online: false }])) };
   let buzzSent = false, answerSent = false, turnKey = "", unlockAt = 0, tick = null;
 
   /* ---------- Identitas HP (agar 1 tim = 1 HP dan bisa tersambung ulang) ---------- */
@@ -1680,6 +1712,11 @@ function createEngine(rng) {
     setStatus(true, "Terhubung ke ruangan " + roomCode);
     $("connectView").hidden = true;
     send({ type: "hello", pid });
+    if (pendingClaim) {
+      send({ type: "claim", team: pendingClaim });
+      if (pendingName != null) send({ type: "name", name: pendingName });
+    }
+    pendingClaim = null; pendingName = null;
     try { localStorage.setItem(STORE, roomCode); } catch { /* abaikan */ }
     try { navigator.wakeLock?.request("screen").catch(() => {}); } catch { /* tidak wajib */ }
   }
@@ -1693,6 +1730,7 @@ function createEngine(rng) {
     loggedOut = true; clearTimeout(retryTimer); clearInterval(tick);
     try { if (conn) conn.close(); } catch { /* abaikan */ }
     try { if (peer) peer.destroy(); } catch { /* abaikan */ }
+    pendingClaim = null; pendingName = null;
     conn = null; peer = null; state = null; you = { team: null }; selSound = null; connectedOnce = false; lostSince = 0;
     $("setupView").hidden = true; $("gameView").hidden = true; $("connectView").hidden = false;
     setStatus(false, "Keluar otomatis: layar utama tidak terhubung. Masukkan kode lagi.");
@@ -1716,11 +1754,11 @@ function createEngine(rng) {
   function showPhoneVerdict(m) {
     const v = $("verdict");
     if (!v || !TEAMS.includes(m.team)) return;
-    const ok = !!m.ok, name = String(m.name || "").slice(0, 40);
-    v.className = ok ? "ok" : "bad";
-    v.querySelector(".vmark").textContent = ok ? "✓" : "✕";
-    v.querySelector(".vlogo").innerHTML = ok ? logoSvg(m.team) : "";
-    v.querySelector(".vname").textContent = ok ? name : name + " salah";
+    const first = m.kind === "first", ok = !!m.ok && !first, name = String(m.name || "").slice(0, 40);
+    v.className = first ? "first" : ok ? "ok" : "bad";
+    v.querySelector(".vmark").textContent = first ? "" : ok ? "✓" : "✕";
+    v.querySelector(".vlogo").innerHTML = (ok || first) ? logoSvg(m.team) : "";
+    v.querySelector(".vname").textContent = first ? name + " menjawab duluan!" : ok ? name : name + " salah";
     v.querySelector(".vpts").textContent = String(m.sub || "");
     v.querySelectorAll(".cf").forEach((n) => n.remove());
     if (ok) {
@@ -1733,9 +1771,9 @@ function createEngine(rng) {
     }
     v.hidden = false;
     const box = v.querySelector(".vbox"); box.style.animation = "none"; void box.offsetWidth; box.style.animation = "";
-    try { navigator.vibrate?.(ok ? [60, 40, 60] : [200]); } catch { /* abaikan */ }
+    try { navigator.vibrate?.(first ? [40] : ok ? [60, 40, 60] : [200]); } catch { /* abaikan */ }
     clearTimeout(verdictT);
-    verdictT = setTimeout(() => { v.hidden = true; }, ok ? 2200 : 1400);
+    verdictT = setTimeout(() => { v.hidden = true; }, first ? 1500 : ok ? 2200 : 1400);
   }
   function onData(m) {
     if (!m) return;
@@ -1783,7 +1821,11 @@ function createEngine(rng) {
       const b = el("button", "pickBtn " + (mine || !info.taken ? t : "taken") + (mine ? " mine" : ""));
       b.append(el("b", null, t), el("span", null, mine ? "Tim kamu ✓" : info.taken ? "Dipakai HP lain" : "Kosong"));
       b.disabled = (info.taken && !mine) || (locked && !mine);
-      b.addEventListener("click", () => { if (!mine) send({ type: "claim", team: t }); });
+      b.addEventListener("click", () => {
+        if (mine) return;
+        if (conn && conn.open) send({ type: "claim", team: t });
+        else { pendingClaim = t; you = { team: t }; renderSetup(state || previewState); }
+      });
       return b;
     }));
     $("teamNote").textContent = locked
@@ -1808,7 +1850,7 @@ function createEngine(rng) {
       b.disabled = !!usedBy && !isMine;
       b.addEventListener("click", () => {
         playPreview(snd.file);
-        if (!locked && !usedBy) { selSound = snd.id; renderSetup(state); }
+        if (!locked && !usedBy) { selSound = snd.id; renderSetup(state || previewState); }
       });
       return b;
     }));
@@ -1826,7 +1868,7 @@ function createEngine(rng) {
     const mineTurn = s.phase === "answering" && s.turn === me;
     $("optBox").hidden = !(mineTurn || (s.phase === "reveal" && s.options.length));
     if (!mineTurn && s.phase !== "reveal") return;
-    const ready = mineTurn && !answerSent && Date.now() >= unlockAt;
+    const ready = mineTurn && !s.paused && !answerSent && Date.now() >= unlockAt;
     $("optWait").textContent = !mineTurn ? "" : answerSent ? "Jawaban terkirim…" : ready ? "Pilih jawabanmu!" : "Bersiap… tombol jawaban aktif sebentar lagi";
     $("optList").replaceChildren(...s.options.map((text, i) => {
       let cls = "optbtn";
@@ -1837,7 +1879,7 @@ function createEngine(rng) {
       b.append(el("b", null, "ABCD"[i]), el("span", null, text));
       b.disabled = !mineTurn || !ready || s.eliminated.includes(i);
       b.addEventListener("click", () => {
-        if (answerSent || Date.now() < unlockAt) return;
+        if (answerSent || Date.now() < unlockAt || (state && state.paused)) return;
         answerSent = true;
         send({ type: "answer", index: i });
         navigator.vibrate?.(40);
@@ -1849,7 +1891,7 @@ function createEngine(rng) {
   function renderTimer() {
     const t = $("timer");
     if (!t) return;
-    if (state && state.paused && state.phase === "open") { t.hidden = false; t.textContent = "⏱ " + Math.max(0, Math.ceil((state.remainMs || 0) / 1000)); t.className = "timer"; return; }
+    if (state && state.paused && state.phase === "answering") { t.hidden = false; t.textContent = "⏱ " + Math.max(0, Math.ceil((state.remainMs || 0) / 1000)); t.className = "timer"; return; }
     if (!state || state.remainMs == null || !timerEnd || !(state.phase === "open" || state.phase === "answering")) { t.hidden = true; return; }
     const left = Math.max(0, Math.ceil((timerEnd - Date.now()) / 1000));
     t.hidden = false; t.textContent = "⏱ " + left; t.className = "timer" + (left <= 10 ? " low" : "");
@@ -1908,11 +1950,13 @@ function createEngine(rng) {
     $("codeInput").addEventListener("keydown", (e) => { if (e.key === "Enter") connectToHost(e.target.value); });
     $("nameInput").addEventListener("input", () => {
       clearTimeout(nameTimer);
+      pendingName = $("nameInput").value;
       nameTimer = setTimeout(() => send({ type: "name", name: $("nameInput").value }), 350);
     });
     $("confirmSound").addEventListener("click", () => {
       const snd = SOUNDS.find((x) => x.id === selSound);
       if (!snd) return;
+      if (!(conn && conn.open)) { toast("Masih menghubungkan, tunggu sebentar…"); return; }
       if (!confirm("Pilih suara \"" + snd.label + "\"? Setelah dikonfirmasi tidak bisa diganti dan tim juga terkunci.")) return;
       send({ type: "sound", id: snd.id });
     });
@@ -1921,7 +1965,13 @@ function createEngine(rng) {
     let saved = "";
     try { saved = localStorage.getItem(STORE) || ""; } catch { /* abaikan */ }
     const initial = fromUrl || saved;
-    if (initial) { $("codeInput").value = initial.toUpperCase(); if (fromUrl) connectToHost(initial); }
+    if (initial) {
+      $("codeInput").value = initial.toUpperCase();
+      if (fromUrl) {
+        if (String(fromUrl).trim().length >= 5) { $("connectView").hidden = true; $("setupView").hidden = false; renderSetup(previewState); }   // langsung tampil menu pilih tim
+        connectToHost(initial);
+      }
+    }
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && roomCode && !loggedOut && !(conn && conn.open)) connectToHost(roomCode);
     });
